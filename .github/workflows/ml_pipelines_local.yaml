@@ -1,0 +1,300 @@
+name: ML Pipelines (Local Stack)
+
+# Replaces: .github/workflows/ml_pipelines.yaml
+#
+# Original ran five Hopsworks-connected notebooks in sequence:
+#   1_fp_computing_features.ipynb   → feature_engineering
+#   2_tp_training_retrieval_model.ipynb → train_retrieval
+#   3_tp_training_ranking_model.ipynb   → train_ranking
+#   4_ip_computing_item_embeddings.ipynb → computing_and_indexing_embeddings
+#   5_ip_creating_deployments.ipynb     → create_deployments  (KServe)
+#
+# Local version replaces every Hopsworks call with open-source equivalents:
+#   Hopsworks Feature Store  → Parquet on disk  (scripts/run_feature_pipeline.py)
+#   Hopsworks Model Registry → MLflow           (sqlite:///mlruns.db)
+#   Hopsworks Embedding Index → FAISS            (scripts/create_embeddings.py)
+#   KServe deployments        → FastAPI server   (recsys_local/serving/server.py)
+#
+# Secrets required (Settings → Secrets and variables → Actions):
+#   KAGGLE_USERNAME  — Kaggle account username
+#   KAGGLE_KEY       — Kaggle API key
+#   OPENAI_API_KEY   — OpenAI key (optional; only used by the LLM ranker)
+#
+# Secrets removed vs original:
+#   HOPSWORKS_API_KEY — no longer needed
+
+on:
+  # Uncomment to run the full pipeline every Sunday at midnight UTC.
+  # Total runtime on ubuntu-latest (SMALL dataset): ~25 min.
+  # schedule:
+  #   - cron: '0 0 * * 0'
+
+  # Uncomment to run on every commit to main.
+  # push:
+  #   branches:
+  #     - main
+
+  workflow_dispatch:   # Always available: run manually from the Actions tab.
+
+# Cancel any in-progress run of the same workflow on the same ref so that
+# a new commit / manual trigger does not queue behind an older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# ── Shared environment ────────────────────────────────────────────────────────
+# These values are visible to all jobs.  Per-job overrides are possible via
+# the job-level `env:` block.
+env:
+  CUSTOMER_DATA_SIZE: SMALL          # SMALL=1 000 customers (~25 min); MEDIUM=5 000; LARGE=50 000
+  MLFLOW_TRACKING_URI: sqlite:///mlruns.db
+  REDIS_HOST: localhost
+  REDIS_PORT: "6379"
+  UV_VERSION: "0.4.30"
+  TORCH_INDEX_URL: https://download.pytorch.org/whl/cpu
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Job 1 — Feature Pipeline
+# Hopsworks equivalent: feature_engineering job (ran notebook 1)
+# ═════════════════════════════════════════════════════════════════════════════
+jobs:
+  run-feature-pipeline:
+    name: Feature Pipeline
+    runs-on: ubuntu-latest
+
+    # Redis is required by run_feature_pipeline.py for the online feature store.
+    # GitHub Actions makes the service reachable at localhost:6379.
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Python toolchain ──────────────────────────────────────────────────
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      # Cache uv's download store so repeated runs don't re-download wheels.
+      - name: Cache uv packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('pyproject_local.toml') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      # Cache the pipeline's intermediate Parquet files (raw CSVs converted
+      # to Parquet + article embeddings).  Saves ~30 min of download + embed
+      # time on cache hits.
+      - name: Cache pipeline intermediate data
+        uses: actions/cache@v4
+        with:
+          path: data/_pipeline_cache
+          key: pipeline-cache-${{ runner.os }}-${{ env.CUSTOMER_DATA_SIZE }}-v1
+          restore-keys: |
+            pipeline-cache-${{ runner.os }}-${{ env.CUSTOMER_DATA_SIZE }}-
+            pipeline-cache-${{ runner.os }}-
+
+      # ── Dependencies ──────────────────────────────────────────────────────
+      # Install CPU-only torch as a separate step so Docker/Actions can cache
+      # this ~800 MB wheel independently of the rest of the project deps.
+      - name: Install PyTorch (CPU)
+        run: |
+          pip install --no-cache-dir torch \
+            --index-url ${{ env.TORCH_INDEX_URL }}
+
+      - name: Install project dependencies
+        run: |
+          uv pip install --system --no-cache \
+            --project pyproject_local.toml \
+            --extra-index-url ${{ env.TORCH_INDEX_URL }}
+
+      # ── Data download ─────────────────────────────────────────────────────
+      # Downloads articles.csv, customers.csv, transactions_train.csv from the
+      # H&M Kaggle competition (https://www.kaggle.com/c/h-and-m-personalized-fashion-recommendations).
+      # Skipped automatically if all three files already exist.
+      # Hopsworks equivalent: dataset assumed pre-uploaded to the project.
+      - name: Download H&M dataset from Kaggle
+        run: make -f Makefile.local download-data
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+
+      # ── Feature pipeline ──────────────────────────────────────────────────
+      # Runs scripts/run_feature_pipeline.py which:
+      #   - Engineers article, customer, and transaction features
+      #   - Samples CUSTOMER_DATA_SIZE customers
+      #   - Writes Parquet feature groups to data/feature_store/offline/
+      #   - Writes Redis hashes for the online store (customers + articles)
+      #   - Builds the retrieval and ranking feature views
+      # Hopsworks equivalent: uv run ipython notebooks/1_fp_computing_features.ipynb
+      - name: Run feature engineering
+        run: make -f Makefile.local feature-engineering
+
+      # ── Publish artifact ──────────────────────────────────────────────────
+      # Upload only the offline feature store (Parquet files, ~50–200 MB for
+      # SMALL).  Raw CSVs (~3 GB) and the pipeline cache are NOT uploaded —
+      # the cache is handled by actions/cache above.
+      - name: Upload offline feature store
+        uses: actions/upload-artifact@v4
+        with:
+          name: feature-store-offline
+          path: data/feature_store/offline/
+          retention-days: 7
+          if-no-files-found: error
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Job 2 — Training Pipeline
+# Hopsworks equivalent: train_retrieval + train_ranking +
+#                        computing_and_indexing_embeddings jobs
+#                        (ran notebooks 2, 3, 4)
+# ═════════════════════════════════════════════════════════════════════════════
+  run-training-pipeline:
+    name: Training Pipeline
+    runs-on: ubuntu-latest
+    needs: run-feature-pipeline
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Cache uv packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('pyproject_local.toml') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Install PyTorch (CPU)
+        run: |
+          pip install --no-cache-dir torch \
+            --index-url ${{ env.TORCH_INDEX_URL }}
+
+      - name: Install project dependencies
+        run: |
+          uv pip install --system --no-cache \
+            --project pyproject_local.toml \
+            --extra-index-url ${{ env.TORCH_INDEX_URL }}
+
+      # Restore the offline feature store written by job 1.
+      - name: Download offline feature store artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: feature-store-offline
+          path: data/feature_store/offline/
+
+      # ── Retrieval model ───────────────────────────────────────────────────
+      # Trains the Two-Tower PyTorch model on the retrieval feature view.
+      # Saves query_model to MLflow (sqlite:///mlruns.db).
+      # Hopsworks equivalent: uv run ipython notebooks/2_tp_training_retrieval_model.ipynb
+      - name: Train Two-Tower retrieval model
+        run: make -f Makefile.local train-retrieval
+
+      # ── Ranking model ─────────────────────────────────────────────────────
+      # Trains the CatBoost ranking model on the ranking feature view.
+      # Saves ranking_model to MLflow.
+      # Hopsworks equivalent: uv run ipython notebooks/3_tp_training_ranking_model.ipynb
+      - name: Train CatBoost ranking model
+        run: make -f Makefile.local train-ranking
+
+      # ── Candidate embeddings ──────────────────────────────────────────────
+      # Runs all articles through the item tower; builds a FAISS IVF cosine
+      # index at data/feature_store/vectors/candidate_embeddings/.
+      # Hopsworks equivalent: uv run ipython notebooks/4_ip_computing_item_embeddings.ipynb
+      - name: Create candidate embeddings (FAISS index)
+        run: make -f Makefile.local create-embeddings
+
+      # ── Publish artifacts ─────────────────────────────────────────────────
+      # Retain both the MLflow registry (mlruns/ + mlruns.db) and the FAISS
+      # vector store for 30 days so the serving layer can download them without
+      # re-training.
+      - name: Upload trained models and FAISS index
+        uses: actions/upload-artifact@v4
+        with:
+          name: trained-models
+          path: |
+            mlruns/
+            mlruns.db
+            data/feature_store/vectors/
+          retention-days: 30
+          if-no-files-found: error
+
+# ═════════════════════════════════════════════════════════════════════════════
+# Job 3 — Test Suite
+# No direct Hopsworks equivalent — the original had no automated tests.
+# ═════════════════════════════════════════════════════════════════════════════
+  run-tests:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    needs: run-training-pipeline
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Cache uv packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: uv-${{ runner.os }}-${{ hashFiles('pyproject_local.toml') }}
+          restore-keys: |
+            uv-${{ runner.os }}-
+
+      - name: Install PyTorch (CPU)
+        run: |
+          pip install --no-cache-dir torch \
+            --index-url ${{ env.TORCH_INDEX_URL }}
+
+      - name: Install project dependencies (including dev extras)
+        run: |
+          uv pip install --system --no-cache \
+            --project pyproject_local.toml \
+            --extra-index-url ${{ env.TORCH_INDEX_URL }} && \
+          uv pip install --system pytest pytest-asyncio
+
+      # Restore offline feature store for test_feature_store.py
+      # (tests are isolated via tmp_path but importing the module resolves paths).
+      - name: Download offline feature store artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: feature-store-offline
+          path: data/feature_store/offline/
+
+      # Restore trained models + FAISS index for test_server.py.
+      # test_server.py mocks the lifespan so real models are not loaded, but
+      # the MLflow SQLite DB must exist for the module-level singletons to
+      # initialise without raising on import.
+      - name: Download trained models artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: trained-models
+
+      # ── Test suite ────────────────────────────────────────────────────────
+      # Runs:
+      #   tests/test_feature_store.py  — offline + online store (Redis skipped)
+      #   tests/test_vector_store.py   — FAISS build/query/delete (tmp_path)
+      #   tests/test_server.py         — FastAPI endpoints (mocked lifespan)
+      - name: Run pytest
+        run: make -f Makefile.local test

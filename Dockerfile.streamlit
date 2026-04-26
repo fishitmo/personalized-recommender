@@ -1,0 +1,85 @@
+# Dockerfile.streamlit — Streamlit recommendation UI
+#
+# Replaces: the Hopsworks-connected streamlit_app.py which required a live
+#           Hopsworks project, KServe deployments, and feature views.
+# Runs:     streamlit_app_local.py  (calls the local FastAPI server via HTTP)
+#
+# Build
+# -----
+#   docker build -f Dockerfile.streamlit -t recsys-ui .
+#
+# Run (standalone — point API_URL at the running FastAPI server)
+# ---
+#   docker run -d \
+#     --name recsys-ui \
+#     -p 8501:8501 \
+#     -e API_URL=http://host.docker.internal:8000 \
+#     recsys-ui
+#
+# Run via compose (recommended — API_URL is resolved via the compose service name)
+# ---
+#   docker compose up streamlit
+#
+# Notes
+# -----
+#   • This image intentionally contains only the UI and its direct dependencies.
+#     It has no access to the feature store, Redis, MLflow, or model files —
+#     all inference is delegated to the FastAPI server via HTTP.
+#   • API_URL must be set to the address of the recsys-server container.
+#     When running via docker compose it defaults to http://server:8000
+#     (the compose service name).  For standalone use, set it to
+#     http://host.docker.internal:8000 (Docker Desktop) or the server IP.
+#   • The Streamlit config file is created inline to suppress the
+#     "Would you like to receive..." email prompt and disable telemetry.
+
+FROM python:3.11-slim
+
+# ── system dependency ─────────────────────────────────────────────────────────
+# curl is needed by the HEALTHCHECK only; no build tools required.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# ── minimal dependency set ────────────────────────────────────────────────────
+# Only the packages actually imported by streamlit_app_local.py are installed.
+# Keeping this list tight keeps the image under 400 MB and the layer rebuild
+# fast when the UI code changes.
+RUN pip install --no-cache-dir \
+        streamlit \
+        httpx \
+        pydantic \
+        pydantic-settings \
+        python-dotenv \
+        loguru
+
+# ── Streamlit configuration ───────────────────────────────────────────────────
+# Suppress the new-user email prompt and disable usage stats collection so
+# the container starts cleanly in CI / unattended environments.
+RUN mkdir -p /root/.streamlit && \
+    printf '[general]\nemail = ""\n\n[browser]\ngatherUsageStats = false\n' \
+    > /root/.streamlit/credentials.toml
+
+# ── application source ────────────────────────────────────────────────────────
+COPY streamlit_app_local.py ./streamlit_app_local.py
+
+# ── default environment ───────────────────────────────────────────────────────
+# API_URL can be overridden at runtime via -e or compose environment section.
+ENV API_URL=http://server:8000
+
+# ── expose ────────────────────────────────────────────────────────────────────
+EXPOSE 8501
+
+# ── health check ─────────────────────────────────────────────────────────────
+# Streamlit exposes a built-in health endpoint at /_stcore/health.
+# 20 s start period gives Streamlit time to complete its initial import.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD curl -f http://localhost:8501/_stcore/health || exit 1
+
+# ── entry point ───────────────────────────────────────────────────────────────
+CMD ["streamlit", "run", "streamlit_app_local.py", \
+     "--server.port=8501", \
+     "--server.address=0.0.0.0", \
+     "--server.headless=true", \
+     "--server.fileWatcherType=none"]

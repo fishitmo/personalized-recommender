@@ -1,0 +1,121 @@
+# Dockerfile.server — FastAPI inference server
+#
+# Replaces: Hopsworks KServe deployments (query_transformer + ranking_server)
+# Runs:     recsys_local/serving/server.py  (4-stage retrieval → ranking pipeline)
+#
+# Build
+# -----
+#   docker build -f Dockerfile.server -t recsys-server .
+#
+# Run (standalone — requires Redis and pre-built data volumes)
+# ---
+#   docker run -d \
+#     --name recsys-server \
+#     -p 8000:8000 \
+#     -v $(pwd)/data:/app/data \
+#     -v $(pwd)/mlruns:/app/mlruns \
+#     -v $(pwd)/mlruns.db:/app/mlruns.db \
+#     -e REDIS_HOST=host.docker.internal \
+#     recsys-server
+#
+# Run via compose (recommended — Redis is provided by the compose stack)
+# ---
+#   docker compose up server
+#
+# Notes
+# -----
+#   • Torch is installed separately (CPU wheel) before the rest of the deps so
+#     Docker can cache that expensive layer independently.
+#   • FAISS requires libgomp1 (OpenMP runtime) at runtime; install it from apt.
+#   • The data/ and mlruns/ directories are expected to be bind-mounted from the
+#     host at runtime (they contain the Parquet feature store, FAISS index, and
+#     MLflow artifact store written by the pipeline scripts).
+#   • The server loads both models (TwoTower + CatBoost) from the MLflow SQLite
+#     registry (mlruns.db) at startup — no GPU required in the container.
+
+FROM python:3.11-slim
+
+# ── system dependencies ───────────────────────────────────────────────────────
+# build-essential : needed to compile any C extensions during pip install
+# libgomp1        : OpenMP runtime required by faiss-cpu at import time
+# curl            : used by the HEALTHCHECK
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        libgomp1 \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── uv package manager ────────────────────────────────────────────────────────
+RUN pip install --no-cache-dir uv
+
+WORKDIR /app
+
+# ── dependency files (copied early for layer caching) ────────────────────────
+COPY pyproject_local.toml ./pyproject.toml
+
+# ── CPU-only PyTorch (separate layer — large wheel, changes rarely) ──────────
+# Installing torch first lets Docker cache this 800 MB layer independently of
+# all other application dependencies.
+RUN pip install --no-cache-dir torch \
+        --index-url https://download.pytorch.org/whl/cpu
+
+# ── remaining application dependencies via uv ────────────────────────────────
+# Exclude torch (already installed above) and streamlit (UI-only, not needed
+# in the server container) to keep the image lean.
+RUN uv pip install --system --no-cache \
+        --no-deps-of torch \
+        --project . \
+        --extra-index-url https://download.pytorch.org/whl/cpu \
+    || uv pip install --system --no-cache \
+        fastapi \
+        "uvicorn[standard]" \
+        httpx \
+        pydantic \
+        pydantic-settings \
+        python-dotenv \
+        loguru \
+        redis \
+        mlflow \
+        faiss-cpu \
+        catboost \
+        scikit-learn \
+        pandas \
+        numpy \
+        pyarrow \
+        polars \
+        langchain \
+        langchain-openai \
+        openai
+
+# ── application source ────────────────────────────────────────────────────────
+COPY recsys_local/ ./recsys_local/
+COPY scripts/train_two_tower.py  ./scripts/train_two_tower.py
+COPY scripts/train_ranking.py    ./scripts/train_ranking.py
+
+# ── default config (overridden by bind-mounted .env at runtime if present) ────
+COPY .env.example ./.env
+
+# ── runtime directories ───────────────────────────────────────────────────────
+# Created here so the container starts cleanly even without a bind mount.
+# In production, bind-mount the host data/ and mlruns/ directories instead.
+RUN mkdir -p data/feature_store/offline \
+             data/feature_store/vectors \
+             data/_pipeline_cache \
+             mlruns
+
+# ── expose ────────────────────────────────────────────────────────────────────
+EXPOSE 8000
+
+# ── health check ─────────────────────────────────────────────────────────────
+# Polls /health every 30 s; marks container unhealthy after 3 consecutive
+# failures.  The 60 s start period gives the server time to load both models
+# from the MLflow registry before the first probe fires.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:8000/health || exit 1
+
+# ── entry point ───────────────────────────────────────────────────────────────
+CMD ["uvicorn", "recsys_local.serving.server:app", \
+     "--host", "0.0.0.0", \
+     "--port", "8000", \
+     "--workers", "1", \
+     "--log-level", "info"]

@@ -1,0 +1,91 @@
+.PHONY: install services-up services-down download-data feature-engineering \
+        train-retrieval train-ranking create-embeddings \
+        start-server start-ui all test
+
+# ── Install ───────────────────────────────────────────────────────────────────
+# Replaces: manual pip install of the hopsworks[python] bundle
+# Uses uv to sync all dependencies from pyproject_local.toml into .venv
+install:
+	uv sync --project pyproject_local.toml
+
+# ── Infrastructure ────────────────────────────────────────────────────────────
+# Replaces: Hopsworks managed Feature Store (online) + Model Registry
+# Starts Redis (online feature store) and MLflow (model registry) via Docker
+services-up:
+	docker compose up -d redis mlflow
+
+# Tears down the local infrastructure containers
+services-down:
+	docker compose down
+
+# ── Raw data ──────────────────────────────────────────────────────────────────
+# Replaces: notebooks/0_* or manual Kaggle download steps
+# Downloads the H&M dataset from Kaggle using the KAGGLE_* env vars in .env
+download-data:
+	uv run python scripts/download_data.py
+
+# ── Feature pipeline ──────────────────────────────────────────────────────────
+# Replaces: notebooks/1_fp_computing_features.ipynb → Hopsworks Feature Store
+#   - customers, articles, transactions, interactions, ranking Feature Groups
+#   - Writes Parquet files to OFFLINE_STORE_ROOT (data/feature_store/offline/)
+#   - Writes customer/article features to Redis (online store)
+feature-engineering:
+	uv run python scripts/run_feature_pipeline.py
+
+# ── Retrieval model training ──────────────────────────────────────────────────
+# Replaces: notebooks/2_tp_training_retrieval_model.ipynb → Hopsworks Feature View
+#           + Hopsworks Model Registry (tensorflow flavour)
+#   - Reads training data from OFFLINE_STORE_ROOT
+#   - Logs query_model and candidate_model to MLflow (QUERY_MODEL_NAME)
+train-retrieval:
+	uv run python scripts/train_two_tower.py
+
+# ── Ranking model training ────────────────────────────────────────────────────
+# Replaces: notebooks/3_tp_training_ranking_model.ipynb → Hopsworks Feature View
+#           + Hopsworks Model Registry (python/catboost flavour)
+#   - Reads ranking dataset from OFFLINE_STORE_ROOT
+#   - Logs CatBoost ranking_model to MLflow (RANKING_MODEL_NAME)
+train-ranking:
+	uv run python scripts/train_ranking.py
+
+# ── Candidate embeddings ──────────────────────────────────────────────────────
+# Replaces: notebooks/4_ip_computing_item_embeddings.ipynb
+#           → Hopsworks candidate_embeddings Feature Group + Embedding Index
+#   - Downloads candidate_model from MLflow
+#   - Encodes all articles into 16-dim vectors
+#   - Builds and saves FAISS index to VECTOR_STORE_ROOT (ITEM_INDEX_NAME)
+create-embeddings:
+	uv run python scripts/create_embeddings.py
+
+# ── FastAPI inference server ───────────────────────────────────────────────────
+# Replaces: notebooks/5_ip_creating_deployments.ipynb
+#           → Hopsworks KServe query_model + ranking_model deployments
+#   - Loads models from MLflow, FAISS index from VECTOR_STORE_ROOT
+#   - Reads online features from Redis at request time
+#   - Exposes POST /recommendations on SERVER_HOST:SERVER_PORT
+start-server:
+	uv run uvicorn recsys_local.serving.server:app \
+		--host $${SERVER_HOST:-0.0.0.0} \
+		--port $${SERVER_PORT:-8000} \
+		--reload
+
+# ── Streamlit UI ──────────────────────────────────────────────────────────────
+# Replaces: make start-ui (original calls the Hopsworks-backed streamlit_app.py)
+#   - Runs a local variant that talks to the FastAPI server instead of Hopsworks
+start-ui:
+	RANKING_MODEL_TYPE=ranking uv run python -m streamlit run streamlit_app_local.py
+
+# ── Full pipeline ─────────────────────────────────────────────────────────────
+# Replaces: make all (original ran notebooks 1-6 end-to-end against Hopsworks)
+#   Runs every pipeline step in dependency order:
+#     download-data → feature-engineering → train-retrieval → train-ranking
+#     → create-embeddings
+#   Services must already be running (make services-up) before calling this.
+all: download-data feature-engineering train-retrieval train-ranking create-embeddings
+
+# ── Tests ─────────────────────────────────────────────────────────────────────
+# No direct Hopsworks equivalent — adds a local test suite
+# Uses .venv/bin/python directly to avoid uv picking up the wrong pyproject.toml
+# (the repo root also contains pyproject.toml for the original hopsworks stack).
+test:
+	python -m pytest tests/ -v
